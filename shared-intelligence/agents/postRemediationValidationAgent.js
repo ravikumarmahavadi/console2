@@ -1,0 +1,11 @@
+"use strict";
+const ledger=require("../services/auditTrailLedger");
+const circuit=require("../services/circuitBreakerService");
+const jobs=new Map();
+const PHASES=[{name:"1m",delayMs:60000},{name:"5m",delayMs:300000},{name:"15m",delayMs:900000}];
+function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
+async function check(connector,action,phase){const validation=await connector.validateAction(action); const evidence=connector.collectEvidence?await connector.collectEvidence({namespace:action.namespace,service:action.service||action.targetName,environment:action.environment,cluster:action.cluster}):[]; const newExceptions=evidence.filter(item=>/exception|error|crash|oom|failed/i.test(`${item.summary||""} ${item.status||""}`)); return {phase,checkedAt:new Date().toISOString(),success:Boolean(validation.success)&&newExceptions.length===0,validation,newExceptions};}
+async function run(jobId,connector,action,rollback){const job=jobs.get(jobId); const scale=Math.max(0,Number(process.env.VALIDATION_INTERVAL_SCALE||1)); try{for(const phase of PHASES){await delay(phase.delayMs*scale); const result=await check(connector,action,phase.name); job.results.push(result); ledger.append({type:"POST_REMEDIATION_VALIDATION",jobId,action,phase:result}); if(!result.success){job.status="FAILED"; const breaker=circuit.recordFailure(action,`Validation ${phase.name} failed`); if(breaker.open&&rollback){job.rollback=await rollback(); job.pagedHuman=true; ledger.append({type:"CIRCUIT_BREAKER_OPEN",jobId,breaker,rollback:job.rollback,pageHuman:true});} return;}} job.status="PASSED";circuit.recordSuccess(action);}catch(error){job.status="FAILED";job.error=error.message;circuit.recordFailure(action,error.message);ledger.append({type:"VALIDATION_ERROR",jobId,error:error.message});}}
+function schedule(connector,action,rollback){const jobId=`validation-${Date.now()}-${Math.random().toString(16).slice(2)}`;jobs.set(jobId,{jobId,status:"SCHEDULED",createdAt:new Date().toISOString(),phases:PHASES.map(p=>p.name),results:[]});setImmediate(()=>run(jobId,connector,action,rollback));return jobs.get(jobId);}
+function get(jobId){return jobs.get(jobId)||null;}
+module.exports={schedule,get,PHASES,check};

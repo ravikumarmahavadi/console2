@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+  namespace: demo-selfheal
+  labels:
+    app.kubernetes.io/name: order-api
+    topoflow.io/service-id: order-api
+spec:
+  type: ClusterIP
+  selector:
+    app: order-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3000

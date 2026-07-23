@@ -1,0 +1,178 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+  }
+
+  parameters {
+    string(name: 'IMAGE_REPOSITORY', defaultValue: 'yourdockerhubuser/order-api', description: 'Container image repository without a tag')
+    string(name: 'DOCKER_CREDENTIALS_ID', defaultValue: '', description: 'Optional Jenkins username/password credential ID for the registry')
+    string(name: 'K8SAI_BASE_URL', defaultValue: 'http://host.docker.internal:3001', description: 'K8SAI server URL reachable from the Jenkins agent')
+    string(name: 'K8SAI_EVIDENCE_TOKEN_CREDENTIAL_ID', defaultValue: '', description: 'Optional Jenkins secret-text credential ID matching DELIVERY_EVIDENCE_TOKEN')
+    booleanParam(name: 'SIMULATE_PIPELINE_FAILURE', defaultValue: false, description: 'Fail safely before image build to test pipeline RCA')
+  }
+
+  environment {
+    SERVICE_ID = 'order-api'
+    K8S_NAMESPACE = 'demo-selfheal'
+    K8S_DEPLOYMENT = 'order-api'
+    K8S_SERVICE = 'order-api'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          env.GIT_COMMIT_FULL = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+          env.GIT_COMMIT_SHORT = env.GIT_COMMIT_FULL.take(12)
+          env.IMAGE_REFERENCE = "${params.IMAGE_REPOSITORY}:${env.GIT_COMMIT_FULL}"
+        }
+      }
+    }
+
+    stage('Test') {
+      steps {
+        sh 'npm test'
+      }
+    }
+
+    stage('Controlled Failure Gate') {
+      when { expression { return params.SIMULATE_PIPELINE_FAILURE } }
+      steps {
+        error('SIMULATE_PIPELINE_FAILURE=true: controlled Jenkins failure created for K8SAI validation')
+      }
+    }
+
+    stage('Build Image') {
+      steps {
+        sh '''
+          set -eu
+          docker build \
+            --build-arg GIT_COMMIT="$GIT_COMMIT_FULL" \
+            --build-arg BUILD_URL="$BUILD_URL" \
+            -t "$IMAGE_REFERENCE" .
+        '''
+      }
+    }
+
+    stage('Push Image') {
+      steps {
+        script {
+          if (params.DOCKER_CREDENTIALS_ID?.trim()) {
+            withCredentials([usernamePassword(credentialsId: params.DOCKER_CREDENTIALS_ID, usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+              sh '''
+                set +x
+                printf '%s' "$REGISTRY_PASSWORD" | docker login -u "$REGISTRY_USER" --password-stdin
+                set -x
+                docker push "$IMAGE_REFERENCE"
+              '''
+            }
+          } else {
+            sh 'docker push "$IMAGE_REFERENCE"'
+          }
+          env.IMAGE_DIGEST = sh(script: '''
+            set -eu
+            docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE_REFERENCE" | sed 's/.*@//'
+          ''', returnStdout: true).trim()
+          if (!env.IMAGE_DIGEST?.startsWith('sha256:')) error('Unable to capture immutable image digest after push')
+          env.IMMUTABLE_IMAGE = "${params.IMAGE_REPOSITORY}@${env.IMAGE_DIGEST}"
+        }
+      }
+    }
+
+    stage('Deploy to Kubernetes') {
+      steps {
+        sh '''
+          set -eu
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/service.yaml
+          sed \
+            -e "s|__IMAGE_REFERENCE__|$IMMUTABLE_IMAGE|g" \
+            -e "s|__GIT_COMMIT__|$GIT_COMMIT_FULL|g" \
+            -e "s|__IMAGE_DIGEST__|$IMAGE_DIGEST|g" \
+            k8s/deployment.yaml | kubectl apply -f -
+
+          kubectl annotate deployment/order-api -n "$K8S_NAMESPACE" --overwrite \
+            topoflow.io/service-id="$SERVICE_ID" \
+            topoflow.io/repository="$GIT_URL" \
+            topoflow.io/commit-sha="$GIT_COMMIT_FULL" \
+            topoflow.io/pipeline-provider="jenkins" \
+            topoflow.io/pipeline-run-id="$BUILD_NUMBER" \
+            topoflow.io/pipeline-url="$BUILD_URL" \
+            topoflow.io/image-digest="$IMAGE_DIGEST" \
+            topoflow.io/deployed-at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          kubectl rollout status deployment/order-api -n "$K8S_NAMESPACE" --timeout=120s
+        '''
+        script {
+          env.DEPLOYMENT_REVISION = sh(script: '''
+            kubectl get deployment/order-api -n "$K8S_NAMESPACE" -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}'
+          ''', returnStdout: true).trim()
+        }
+      }
+    }
+
+    stage('Validate Application') {
+      steps {
+        sh '''
+          set -eu
+          kubectl exec deployment/order-api -n "$K8S_NAMESPACE" -- node -e \
+            "fetch('http://127.0.0.1:3000/health').then(async r=>{console.log(await r.text());process.exit(r.status===200?0:2)}).catch(e=>{console.error(e);process.exit(3)})"
+        '''
+      }
+    }
+
+    stage('Publish Delivery Evidence') {
+      steps {
+        script {
+          sh '''
+            node - <<'NODE'
+            const fs = require('fs');
+            const payload = {
+              serviceId: process.env.SERVICE_ID,
+              repository: process.env.GIT_URL || null,
+              commitSha: process.env.GIT_COMMIT_FULL,
+              pipelineProvider: 'JENKINS',
+              pipelineName: process.env.JOB_NAME,
+              pipelineRunId: process.env.BUILD_NUMBER,
+              pipelineUrl: process.env.BUILD_URL,
+              status: 'SUCCEEDED',
+              image: process.env.IMAGE_REFERENCE,
+              imageDigest: process.env.IMAGE_DIGEST,
+              namespace: process.env.K8S_NAMESPACE,
+              deployment: process.env.K8S_DEPLOYMENT,
+              deploymentRevision: process.env.DEPLOYMENT_REVISION,
+              healthStatus: 'HEALTHY',
+              healthUrl: '/health'
+            };
+            fs.writeFileSync('delivery-evidence.json', JSON.stringify(payload, null, 2));
+            NODE
+          '''
+          if (params.K8SAI_EVIDENCE_TOKEN_CREDENTIAL_ID?.trim()) {
+            withCredentials([string(credentialsId: params.K8SAI_EVIDENCE_TOKEN_CREDENTIAL_ID, variable: 'K8SAI_EVIDENCE_TOKEN')]) {
+              sh '''
+                set +x
+                curl -fsS -X POST "$K8SAI_BASE_URL/api/enterprise/delivery-evidence" \
+                  -H 'Content-Type: application/json' \
+                  -H "x-delivery-evidence-token: $K8SAI_EVIDENCE_TOKEN" \
+                  --data-binary @delivery-evidence.json
+              '''
+            }
+          } else {
+            echo 'K8SAI evidence token credential is not configured; delivery-evidence.json was created but not posted.'
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'delivery-evidence.json', allowEmptyArchive: true
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "topoflow-demo-order-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Controlled order-api test service for GitHub-Jenkins-Kubernetes evidence-backed self-healing validation.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/health.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
